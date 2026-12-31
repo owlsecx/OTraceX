@@ -3,16 +3,16 @@
 <p align="center"><b>Advanced TCP Path Tracer</b></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000" alt="Platform Linux"/>
-  <img src="https://img.shields.io/badge/Category-OReconnaissance-0a0a0a?style=flat-square&labelColor=b30000" alt="Category OReconnaissance"/>
-  <img src="https://img.shields.io/badge/License-GPL--2.0--only-0a0a0a?style=flat-square&labelColor=b30000" alt="License GPL-2.0-only"/>
-  <img src="https://img.shields.io/badge/Python-3.8%2B-0a0a0a?style=flat-square&labelColor=b30000" alt="Python 3.8+"/>
-  <img src="https://img.shields.io/badge/OwlSec-Toolkit-0a0a0a?style=flat-square&labelColor=b30000" alt="OwlSec Toolkit"/>
-  <img src="https://img.shields.io/badge/Version-1.0-0a0a0a?style=flat-square&labelColor=b30000" alt="Version 1.0"/>
+  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Category-OReconnaissance-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/License-GPL--2.0--only-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Python-3.8%2B-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/OwlSec-Toolkit-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Version-2.0.0-0a0a0a?style=flat-square&labelColor=b30000"/>
 </p>
 
 <p align="center">
-  <a href="https://github.com/owlsecx/OTraceX/releases/tag/v1.0"><b>⬇️ Download v1.0</b></a> ·
+  <a href="https://github.com/owlsecx/OTraceX/releases/tag/v2.0.0"><b>⬇️ Download v2.0.0</b></a> ·
   <a href="https://owlsec.org"><b>owlsec.org</b></a>
 </p>
 
@@ -28,25 +28,26 @@
 > 🔓 **OTraceX is fully open source.** The complete source code is published in
 > this repository under the GNU GPL-2.0. Nothing is hidden: read it, build it, audit it.
 
-OTraceX is a visual traceroute and network-path analysis tool. It can follow an established TCP session (firewall-bypass style), fall back to ICMP or UDP probes, enrich hops with PTR / ASN / GeoIP, measure RTT / jitter / loss, and export results to JSON / CSV / TXT / HTML / XML.
+OTraceX is a visual traceroute and network-path analysis tool. It can follow an established TCP session (through stateful firewalls), fall back to ICMP or UDP probes, enrich hops with PTR / ASN / country, measure RTT / jitter / loss, and export results to JSON / CSV / TXT / HTML / XML.
 
 ---
 
 ## 💭 Why I built this
 
-Classic traceroute dies at the first firewall. I wanted a tracer that can ride an already-open TCP session, still fall back to ICMP / UDP, and hand me a clean hop report with ASN and GeoIP when I need it.
+Classic traceroute dies at the first firewall. I wanted a tracer that can ride an already-open TCP session, still fall back to ICMP / UDP, and hand me a clean hop report with the networks when I need it.
 
 — Khaled.s.Haddad
 
 ---
 ## ✨ Features
 
-- TCP session-based traceroute that injects PSH+ACK probes along an established flow
+- TCP session-based traceroute: repeats an old byte of an established session with a growing TTL; the session itself is not disturbed
 - Quick ICMP Trace and UDP Trace fallbacks when no active session is available
-- Per-hop RTT / jitter / loss, PTR, ASN / Org and optional GeoIP enrichment
+- Per-hop RTT / jitter / loss, PTR, ASN / Org and country of registration
+- Comparison with an earlier trace: other routers, another length, target not reached any more
 - Interface list, last-hops view, ping sweep and AS lookup helpers
 - Export to JSON / CSV / TXT / HTML / XML
-- Interactive menu; `--help` / `--self-test` from the CLI
+- Interactive menu, and every function from the command line with exit codes
 
 ---
 
@@ -54,7 +55,6 @@ Classic traceroute dies at the first firewall. I wanted a tracer that can ride a
 
 - **Linux**
 - From source: Python 3.8+ and [Scapy](https://scapy.net/) (`pip install scapy`)
-- Optional: `geoip2` for GeoIP features
 - Live capture / raw sockets typically need **root** (`sudo`)
 
 ---
@@ -62,7 +62,7 @@ Classic traceroute dies at the first firewall. I wanted a tracer that can ride a
 ## 📥 Install / Download
 
 **Prebuilt Linux x86-64 binary** — download `OTraceX` from the
-[v1.0 release](https://github.com/owlsecx/OTraceX/releases/tag/v1.0):
+[v2.0.0 release](https://github.com/owlsecx/OTraceX/releases/tag/v2.0.0):
 
 ```bash
 chmod +x OTraceX
@@ -82,10 +82,16 @@ sudo python3 OTraceX.py
 
 ## 🚀 Usage
 
-OTraceX is interactive. `--help` prints the reference page; `--self-test` runs an offline check:
+Without arguments the menu opens:
 
 ```bash
 sudo ./OTraceX
+sudo ./OTraceX example.com -o monday.json
+sudo ./OTraceX example.com --mode tcp --port 443 --asn
+sudo ./OTraceX example.com --mode udp --max-hops 20 --probes 5
+sudo ./OTraceX example.com --baseline monday.json -o changes.html   # exit code 3 when the path changed
+./OTraceX --compare monday.json friday.json
+sudo ./OTraceX --sweep 192.168.1.0/24
 ./OTraceX --self-test
 ./OTraceX --help
 ```
@@ -134,9 +140,3 @@ This tool is part of the [OwlSec collection](https://github.com/owlsecx/owl-os#t
 © 2026 Khaled.s.Haddad / Owlsec LLC
 
 Released under the [GNU General Public License v2.0 only](LICENSE) (SPDX: `GPL-2.0-only`).
-
-This tool links against Scapy (GPL-2.0), so the tool as a whole is distributed
-under GPL-2.0. Its full source code is published in this repository (`OTraceX.py`).
-
-> Other OwlSec tools are separate, independent programs and remain under their
-> own licences. This licence applies only to this repository.

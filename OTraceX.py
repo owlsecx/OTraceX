@@ -13,7 +13,7 @@
 # ║   Purpose     : TCP session-based traceroute through firewalls           ║
 # ║   Developer   : khaled.s.haddad                                          ║
 # ║   Website     : owlsec.org                                               ║
-# ║   Version     : v1.0                                                     ║
+# ║   Version     : 2.0.0                                                     ║
 # ║   Year        : 2026                                                     ║
 # ║   Platform    : Debian Linux / OwlOS                                     ║
 # ║                                                                          ║
@@ -27,15 +27,18 @@ import csv
 import time
 import signal
 import socket
-import struct
 import random
 import hashlib
-import tempfile
 import threading
 import subprocess
 import ipaddress
 import re
 import io
+import html
+import atexit
+import argparse
+import warnings
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -44,26 +47,20 @@ from pathlib import Path
 
 # ── Scapy ──────────────────────────────────────────────────────────────────
 SCAPY_OK = False
+warnings.filterwarnings("ignore", message=".*TripleDES.*")
 try:
     from scapy.all import (
-        IP, TCP, ICMP, UDP, Raw,
-        send, sniff, sr1, conf as scapy_conf
+        IP, IPerror, TCP, ICMP, UDP, Raw,
+        AsyncSniffer, L3RawSocket, conf as scapy_conf
     )
+    from scapy.sendrecv import sndrcv
     scapy_conf.verb = 0
     SCAPY_OK = True
 except ImportError:
     pass
 
-# ── GeoIP (optional) ───────────────────────────────────────────────────────
-GEOIP_OK = False
-try:
-    import geoip2.database  # type: ignore
-    GEOIP_OK = True
-except ImportError:
-    pass
-
 # ─── VERSION ───────────────────────────────────────────────────────────────
-VERSION   = "v1.0"
+VERSION   = "2.0.0"
 TOOL_NAME = "OTraceX"
 DEVELOPER = "khaled.s.haddad"
 WEBSITE   = "owlsec.org"
@@ -86,8 +83,15 @@ class C:
     UNDER   = "\033[4m"
     BG_DARK = "\033[48;5;235m"
 
+# No colours in pipes and files, nor when the user does not want them
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
 def c(text: Any, *clrs: str) -> str:
-    return "".join(clrs) + str(text) + C.RESET
+    return "".join(clrs) + str(text) + C.RESET if USE_COLOR else str(text)
+
+def printable(text: str) -> str:
+    """Names from the network without control characters."""
+    return "".join(ch if ch.isprintable() else "?" for ch in text)
 
 def strip_ansi(text: str) -> str:
     return re.sub(r'\033\[[0-9;]*m', '', text)
@@ -131,8 +135,6 @@ def banner():
         warnings.append(c("  [!] Scapy not found — run:  pip install scapy", C.YELLOW))
     if os.geteuid() != 0:
         warnings.append(c("  [!] Root privileges required for raw sockets", C.ORANGE))
-    if not GEOIP_OK:
-        warnings.append(c("  [~] GeoIP disabled — pip install geoip2  (optional)", C.DIM))
     for w_line in warnings:
         print(w_line)
     if warnings:
@@ -198,12 +200,12 @@ def show_help():
     # ── HOW IT WORKS ──
     section_hdr("HOW IT WORKS")
     steps = [
-        ("Step 1", "Open a real TCP session to the target in another terminal"),
-        ("",       "  Example:  nc google.com 80    OR    curl -v google.com"),
-        ("Step 2", "OTraceX sniffs the established session passively"),
-        ("Step 3", "Injects TCP PSH+ACK probes at TTL = 1, 2, 3 …"),
+        ("Step 1", "OTraceX opens a TCP session, or waits for one of yours"),
+        ("",       "  Example:  nc example.com 80    OR    curl -v example.com"),
+        ("Step 2", "It reads the numbers of the established session"),
+        ("Step 3", "It sends old bytes of the session again, TTL = 1, 2, 3 …"),
         ("Step 4", "ICMP time-exceeded replies identify each hop"),
-        ("Step 5", "Trace ends when target IP responds (no more TTL-exceeded)"),
+        ("Step 5", "The target acknowledges them and ignores the bytes: the end"),
     ]
     for k, v in steps:
         if k:
@@ -223,6 +225,7 @@ def show_help():
         ("[6]", "Export Results",  "Save to JSON / CSV / TXT / HTML / XML"),
         ("[7]", "Ping Sweep",      "Quick ICMP reachability sweep of a range"),
         ("[8]", "AS Lookup",       "ASN / Org info for all hops in last trace"),
+        ("[9]", "Compare Traces",  "Other hops, other length of two saved traces"),
         ("[H]", "Help",            "This reference page"),
         ("[0]", "Exit",            "Quit OTraceX"),
     ]
@@ -238,7 +241,7 @@ def show_help():
         ("Loss %",          "Percentage of probes lost at each hop"),
         ("PTR / Hostname",  "Reverse-DNS lookup of hop IP"),
         ("ASN / Org",       "Autonomous System Number and organisation name"),
-        ("GeoIP",           "Country / city location (requires GeoIP DB)"),
+        ("Country",         "Where the network is registered (AS lookup)"),
     ]
     for k, v in metrics:
         item(k, v)
@@ -250,7 +253,7 @@ def show_help():
         ("JSON",  "Full structured data — machine-readable"),
         ("CSV",   "Spreadsheet-compatible — per-hop rows"),
         ("TXT",   "Human-readable plain-text report"),
-        ("HTML",  "Standalone styled web report"),
+        ("HTML",  "One self-contained page"),
         ("XML",   "Enterprise / SIEM-compatible format"),
     ]
     for k, v in fmts:
@@ -274,10 +277,10 @@ def show_help():
     tips = [
         "Use port 80 / 443 / 22 to bypass stateless packet filters.",
         "Increase retries to 3–5 for lossy or congested links.",
-        "Keep your nc / curl session open for the full trace duration.",
+        "Compare with an earlier trace to see where a path changed.",
         "UDP Trace is useful when ICMP is filtered end-to-end.",
         "Export to HTML for a shareable visual report.",
-        "Run with --no-rdns to skip reverse-DNS and speed up traces.",
+        "Everything also works from the terminal: OTraceX --help",
     ]
     for t in tips:
         note(t)
@@ -288,7 +291,6 @@ def show_help():
     reqs = [
         ("Python",  "3.8 or later"),
         ("Scapy",   "pip install scapy          (required)"),
-        ("geoip2",  "pip install geoip2          (optional — GeoIP features)"),
         ("Root",    "sudo / root — raw socket / packet injection"),
         ("OS",      "Linux (OwlOS / Debian recommended)"),
     ]
@@ -304,7 +306,10 @@ def clear():
     os.system("clear")
 
 def pause():
-    input(c("\n  [↩] Press Enter to return to main menu…", C.YELLOW))
+    try:
+        input(c("\n  [↩] Press Enter to continue...", C.YELLOW))
+    except EOFError:
+        pass
 
 def print_header(title: str, subtitle: str = ""):
     w = max(term_width(), 64)
@@ -344,8 +349,6 @@ def warn(msg: str):
 def nfo(msg: str):
     print("  " + c("[*]", C.CYAN)   + "  " + c(msg, C.DIM, C.WHITE))
 
-def dbg(msg: str):
-    print("  " + c("[~]", C.DIM)    + "  " + c(msg, C.DIM))
 
 def ask(prompt: str, default: str = "") -> str:
     dflt = f" [{default}]" if default else ""
@@ -362,9 +365,12 @@ def ask_int(prompt: str, default: int, lo: int = 1, hi: int = 65535) -> int:
 def ask_float(prompt: str, default: float) -> float:
     raw = ask(prompt, str(default))
     try:
-        return float(raw)
+        if 0.05 <= float(raw) <= 60:
+            return float(raw)
     except ValueError:
-        return default
+        pass
+    warn(f"Not usable, using {default:g}")
+    return default
 
 def ask_choice(prompt: str, choices: List[str], default: str = "") -> str:
     """Prompt until the user enters one of the valid choices."""
@@ -440,6 +446,16 @@ class HopInfo:
     pkts_sent:   int            = 0
     pkts_recv:   int            = 0
     status:      HopStatus      = HopStatus.UNKNOWN
+    other_ips:   List[str]      = field(default_factory=list)   # several routers answer
+
+    def add_answer(self, ip: str, rtt: float, status: HopStatus):
+        if self.ip == "*":
+            self.ip = ip
+        elif ip != self.ip and ip not in self.other_ips:
+            self.other_ips.append(ip)
+        if self.status != HopStatus.TARGET:
+            self.status = status
+        self.add_rtt(rtt)
 
     def add_rtt(self, rtt: float):
         self.rtt_samples.append(rtt)
@@ -478,6 +494,7 @@ class HopInfo:
             "pkts_sent":  self.pkts_sent,
             "pkts_recv":  self.pkts_recv,
             "status":     self.status.value,
+            "other_ips":  self.other_ips,
         }
 
 
@@ -491,7 +508,7 @@ class TCPSession:
     seq:        int = 0
     ack:        int = 0
     window:     int = 8192
-    state:      int = 0   # 0=none 1=SYN 2=SYN-ACK 3=established
+    state:      int = 0   # 0=none 1=SYN 2=SYN-ACK 3=established 4=closed
 
     def __post_init__(self):
         if not self.session_id:
@@ -523,6 +540,10 @@ class TraceResult:
         return len(self.hops)
 
     @property
+    def reached(self) -> bool:
+        return any(h.status == HopStatus.TARGET for h in self.hops.values())
+
+    @property
     def duration(self) -> float:
         return (self.end_time or time.time()) - self.start_time
 
@@ -544,13 +565,14 @@ class TraceResult:
             "version":     VERSION,
             "developer":   DEVELOPER,
             "website":     WEBSITE,
-            "generated":   datetime.now().isoformat(),
+            "generated":   datetime.now().isoformat(timespec="seconds"),
             "target":      self.target,
             "target_ip":   self.target_ip,
             "port":        self.port,
             "mode":        self.mode.value,
             "interface":   self.iface,
             "duration_s":  round(self.duration, 2),
+            "reached":     self.reached,
             "total_hops":  self.total_hops,
             "probes_sent": self.probes_sent,
             "probes_recv": self.probes_recv,
@@ -576,8 +598,7 @@ class SessionSniffer:
         self.verbose   = verbose
         self.session:  Optional[TCPSession] = None
         self._lock     = threading.Lock()
-        self._stop     = threading.Event()
-        self._thread:  Optional[threading.Thread] = None
+        self._sniffer  = None
 
     def _handle(self, pkt):
         if not (pkt.haslayer(IP) and pkt.haslayer(TCP)):
@@ -597,13 +618,13 @@ class SessionSniffer:
                         session_id="",
                         src_ip=ip_l.src, src_port=tcp_l.sport,
                         dst_ip=ip_l.dst, dst_port=tcp_l.dport,
-                        seq=tcp_l.seq + 1, window=tcp_l.window, state=1)
+                        seq=(tcp_l.seq + 1) % 2**32, window=tcp_l.window, state=1)
                     if self.verbose:
                         nfo(f"SYN  {ip_l.src}:{tcp_l.sport} → {self.target_ip}:{self.port}")
                 return
             s = self.session
             if from_t and (flags & SYN) and (flags & ACK) and s.state == 1:
-                s.ack   = tcp_l.seq + 1
+                s.ack   = (tcp_l.seq + 1) % 2**32
                 s.state = 2
                 if self.verbose:
                     nfo("SYN-ACK received — handshake in progress")
@@ -613,30 +634,34 @@ class SessionSniffer:
                 if self.verbose:
                     ok(f"Session established — ID {s.session_id}")
             elif s.state == 3:
-                pl = len(bytes(tcp_l.payload)) if tcp_l.payload else 0
-                if to_t and pl:
-                    s.seq += pl
-                elif from_t and pl:
-                    s.ack += pl
+                if (to_t and tcp_l.sport != s.src_port) or (from_t and tcp_l.dport != s.src_port):
+                    return
+                # real length: short frames carry padding
+                pl = ip_l.len - ip_l.ihl * 4 - tcp_l.dataofs * 4
+                end = (tcp_l.seq + pl) % 2**32
+                if to_t and 0 < (end - s.seq) % 2**32 < 2**31:
+                    s.seq = end
+                elif from_t and 0 < (end - s.ack) % 2**32 < 2**31:
+                    s.ack = end
                 # Detect graceful close / reset
                 if (flags & FIN) or (flags & RST):
-                    if self.verbose:
-                        warn("Session closed by remote")
+                    s.state = 4
 
     def start(self):
-        bpf = f"tcp and host {self.target_ip} and port {self.port}"
-        def _sniff():
-            try:
-                sniff(iface=self.iface, filter=bpf, prn=self._handle,
-                      store=False, stop_filter=lambda _: self._stop.is_set())
-            except Exception as exc:
-                if self.verbose:
-                    err(f"Sniffer error: {exc}")
-        self._thread = threading.Thread(target=_sniff, daemon=True)
-        self._thread.start()
+        """Returns when the sniffer really listens; raises OSError."""
+        ready = threading.Event()
+        self._sniffer = AsyncSniffer(
+            iface=self.iface, filter=f"tcp and host {self.target_ip} and port {self.port}",
+            prn=self._handle, store=False, started_callback=ready.set)
+        self._sniffer.start()
+        if not ready.wait(10):
+            raise OSError(f"cannot listen on {self.iface}")
 
     def stop(self):
-        self._stop.set()
+        try:
+            self._sniffer.stop()
+        except Exception:           # it has ended by itself
+            pass
 
     def wait_established(self, timeout: float = 60.0) -> Optional[TCPSession]:
         deadline = time.time() + timeout
@@ -649,282 +674,260 @@ class SessionSniffer:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#   PROBE ENGINE  (TCP PSH+ACK mode)
+#   TRACE ENGINE
 # ═══════════════════════════════════════════════════════════════════════════
+def _open_socket(iface: str):
+    """Socket for whole IP packets. The kernel finds the next hop, so that an
+    address nobody has does not hold up the others."""
+    sock = L3RawSocket(iface=iface)
+    sock.outs.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode() + b"\0")
+    return sock
 
-class ProbeEngine:
-    """Inject TCP probes at controlled TTL values and collect ICMP replies."""
 
-    MAGIC = 0xAB1E7000
+_ctrl_c = threading.Event()         # the packet library keeps Ctrl+C to itself
 
-    def __init__(self, session: TCPSession, result: TraceResult,
-                 iface: str, timeout: float = 3.0,
-                 retries: int = 2, payload_size: int = 20,
-                 verbose: bool = False, rdns: bool = True):
-        self.sess         = session
-        self.result       = result
-        self.iface        = iface
-        self.timeout      = timeout
-        self.retries      = retries
-        self.payload_size = max(payload_size, 14)
-        self.verbose      = verbose
-        self.rdns         = rdns
-        self._pending:    Dict[int, Tuple[int, float]] = {}
-        self._lock        = threading.Lock()
-        self._stop        = threading.Event()
-        self._target_hit  = threading.Event()
 
-    def _mk_id(self) -> int:
-        return self.MAGIC | (random.getrandbits(12) & 0xFFF)
+def _ask_all(sock, probes: List[Any], timeout: float, inter: float) -> List[Tuple[Any, Any, float]]:
+    """(probe, answer, milliseconds) of the probes that are answered."""
+    _ctrl_c.clear()
+    answered, _ = sndrcv(sock, probes, timeout=timeout, inter=inter, verbose=0)
+    if _ctrl_c.is_set():
+        raise KeyboardInterrupt
+    return [(sent, got, max(0.0, (float(got.time) - float(sent.sent_time)) * 1000)) for sent, got in answered]
 
-    def _build_payload(self, pid: int, ttl: int) -> bytes:
-        ts  = int(time.time() * 1000) & 0xFFFFFFFF
-        hdr = struct.pack("!I H I", pid, ttl, ts)
-        pad = max(0, self.payload_size - len(hdr))
-        return hdr + bytes(pad)
 
-    def _send(self, ttl: int) -> Optional[int]:
-        pid     = self._mk_id()
-        payload = self._build_payload(pid, ttl)
-        pkt = (IP(dst=self.sess.dst_ip, ttl=ttl) /
-               TCP(sport=self.sess.src_port, dport=self.sess.dst_port,
-                   seq=self.sess.seq, ack=self.sess.ack,
-                   flags="PA", window=self.sess.window) /
-               Raw(load=payload))
-        try:
-            send(pkt, iface=self.iface, verbose=0)
-            with self._lock:
-                self._pending[pid] = (ttl, time.time())
-            self.result.probes_sent += 1
-            self.sess.seq += len(payload)
-            return pid
-        except Exception as exc:
-            if self.verbose:
-                err(f"Send error TTL={ttl}: {exc}")
-            return None
+_names: Dict[str, Optional[str]] = {}
+_name_pool = ThreadPoolExecutor(max_workers=16)
 
-    def _resolve(self, ip: str) -> Optional[str]:
-        if not self.rdns:
-            return None
-        try:
-            return socket.gethostbyaddr(ip)[0]
-        except Exception:
-            return None
 
-    def _handle_icmp(self, pkt):
-        if not (pkt.haslayer(IP) and pkt.haslayer(ICMP)):
-            return
-        icmp_l = pkt[ICMP]
-        # Accept time-exceeded (11/0) and port-unreachable (3/3 — target reached)
-        if icmp_l.type == 11 and icmp_l.code == 0:
-            reached = False
-        elif icmp_l.type == 3 and icmp_l.code in (0, 1, 2, 3, 9, 10, 13):
-            reached = True
-        else:
-            return
-        inner = icmp_l.payload
-        if not inner.haslayer(IP):
-            return
-        oi = inner[IP]
-        if oi.dst != self.sess.dst_ip:
-            return
-        # Try to extract probe ID from TCP payload
-        pid = None
-        if inner.haslayer(TCP):
-            ot = inner[TCP]
-            if ot.dport != self.sess.dst_port:
-                return
-            try:
-                raw = bytes(ot.payload)
-                if len(raw) >= 4:
-                    pid = struct.unpack("!I", raw[:4])[0]
-            except Exception:
-                pass
-        with self._lock:
-            if pid is not None and pid not in self._pending:
-                return
-            if pid is not None:
-                ttl, sent_ts = self._pending.pop(pid)
-            else:
-                # Fallback: match by TTL in inner header
-                ttl     = oi.ttl
-                sent_ts = time.time() - 0.001
-        rtt       = (time.time() - sent_ts) * 1000
-        responder = pkt[IP].src
-        self.result.probes_recv += 1
-        hostname  = self._resolve(responder)
-        hop = self.result.hops.setdefault(
-            ttl, HopInfo(ttl=ttl, ip=responder, hostname=hostname,
-                         status=HopStatus.RESPONDING))
-        hop.ip       = responder
-        if hostname and not hop.hostname:
-            hop.hostname = hostname
-        if reached or responder == self.sess.dst_ip:
-            hop.status = HopStatus.TARGET
-            self._target_hit.set()
-        else:
-            hop.status = HopStatus.RESPONDING
-        hop.add_rtt(rtt)
-        _print_hop_live(hop)
+def _ptr(ip: str) -> None:
+    try:
+        _names[ip] = printable(socket.gethostbyaddr(ip)[0])
+    except OSError:
+        _names[ip] = None
 
-    def run(self, max_ttl: int = 30) -> TraceResult:
-        section("Live Hop Table  (TCP mode)")
-        _print_hop_header()
-        stop_ev = threading.Event()
-        def _sniff():
-            try:
-                sniff(iface=self.iface, filter="icmp", prn=self._handle_icmp,
-                      store=False, stop_filter=lambda _: stop_ev.is_set())
-            except Exception:
-                pass
-        sniff_t = threading.Thread(target=_sniff, daemon=True)
-        sniff_t.start()
 
-        for ttl in range(1, max_ttl + 1):
-            if self._target_hit.is_set():
+def _add_names(hops: List[HopInfo], patience: float = 1.5) -> None:
+    """Reverse DNS; a silent name server delays a hop only once and shortly."""
+    jobs = [_name_pool.submit(_ptr, h.ip) for h in hops if h.ip != "*" and h.ip not in _names]
+    if jobs:
+        wait(jobs, timeout=patience)
+    for h in hops:
+        h.hostname = _names.get(h.ip)
+
+
+def _finish_hop(result: TraceResult, hop: HopInfo, rdns: bool) -> bool:
+    """Count and print a hop; True when the trace ends here."""
+    result.probes_sent += hop.pkts_sent
+    result.probes_recv += hop.pkts_recv
+    if hop.status == HopStatus.TIMEOUT:
+        _print_hop_timeout(hop.ttl)
+        return False
+    if rdns:
+        _add_names([hop])
+    _print_hop_live(hop)
+    return hop.status in (HopStatus.TARGET, HopStatus.FILTERED)
+
+
+def _status_of(answer, target_ip: str) -> HopStatus:
+    """What an answer to a probe means."""
+    if answer.haslayer(ICMP):
+        kind, code = answer[ICMP].type, answer[ICMP].code
+        if kind == 11:
+            return HopStatus.RESPONDING
+        if kind == 3 and not (code in (2, 3) and answer[IP].src == target_ip):
+            return HopStatus.FILTERED       # a router says that it goes no further
+    return HopStatus.TARGET
+
+
+class _Identities:
+    """IP identification numbers. Routers return the first 28 bytes of a probe
+    for sure, and this number is in them."""
+
+    def __init__(self):
+        self.last = random.randrange(1, 40000)
+
+    def next(self) -> int:
+        self.last = self.last % 65535 + 1
+        return self.last
+
+
+def _simple_trace(result: TraceResult, make_probe, timeout: float, rdns: bool) -> TraceResult:
+    """ICMP and UDP: all probes of a hop at once, then the next hop."""
+    ids  = _Identities()
+    sock = _open_socket(result.iface)
+    try:
+        for ttl in range(1, result.max_ttl + 1):
+            hop = result.hops[ttl] = HopInfo(ttl=ttl, ip="*", status=HopStatus.TIMEOUT)
+            probes = [IP(dst=result.target_ip, ttl=ttl, id=ids.next()) / make_probe() for _ in range(result.retries + 1)]
+            hop.pkts_sent = len(probes)
+            for _, received, rtt in _ask_all(sock, probes, timeout, 0.02):
+                hop.add_answer(received[IP].src, rtt, _status_of(received, result.target_ip))
+            if _finish_hop(result, hop, rdns):
                 break
-            hop = self.result.hops.setdefault(
-                ttl, HopInfo(ttl=ttl, ip="*", status=HopStatus.TIMEOUT))
-            hop.pkts_sent += self.retries + 1
-            for _ in range(self.retries + 1):
-                self._send(ttl)
-                time.sleep(random.uniform(0.05, 0.15))
-            deadline = time.time() + self.timeout
-            while time.time() < deadline:
-                h = self.result.hops.get(ttl)
-                if h and h.status in (HopStatus.RESPONDING, HopStatus.TARGET):
-                    break
-                if self._target_hit.is_set():
-                    break
-                time.sleep(0.05)
-            current = self.result.hops.get(ttl)
-            if current and current.status == HopStatus.TIMEOUT:
-                _print_hop_timeout(ttl)
-
-        stop_ev.set()
-        self.result.end_time = time.time()
-        return self.result
+    except KeyboardInterrupt:
+        _interrupted(result)
+    finally:
+        sock.close()
+    result.end_time = time.time()
+    return result
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-#   ICMP QUICK TRACE
-# ═══════════════════════════════════════════════════════════════════════════
+def _interrupted(result: TraceResult) -> None:
+    print()
+    warn("Stopped — the hops found so far are kept")
+    result.notes = "interrupted"
+    last = max(result.hops, default=0)
+    if last and result.hops[last].status == HopStatus.TIMEOUT:
+        del result.hops[last]           # it had not been given its time
+
 
 def icmp_trace(target_ip: str, iface: str, max_ttl: int = 30,
                timeout: float = 2.0, retries: int = 2,
                rdns: bool = True) -> TraceResult:
-    result = TraceResult(
-        target=target_ip, target_ip=target_ip,
-        port=0, iface=iface, mode=TraceMode.ICMP,
-        start_time=time.time()
-    )
+    result = TraceResult(target=target_ip, target_ip=target_ip, port=0, iface=iface, mode=TraceMode.ICMP,
+                         start_time=time.time(), retries=retries, max_ttl=max_ttl)
     section("Live Hop Table  (ICMP mode)")
     _print_hop_header()
-    for ttl in range(1, max_ttl + 1):
-        hop = HopInfo(ttl=ttl, ip="*", status=HopStatus.TIMEOUT)
-        hop.pkts_sent = retries + 1
-        responded = False
-        for _ in range(retries + 1):
-            try:
-                pkt  = IP(dst=target_ip, ttl=ttl) / ICMP()
-                t0   = time.time()
-                resp = sr1(pkt, iface=iface, timeout=timeout, verbose=0)
-                if resp is None:
-                    continue
-                rtt       = (time.time() - t0) * 1000
-                result.probes_sent += 1
-                result.probes_recv += 1
-                responder = resp[IP].src
-                hostname: Optional[str] = None
-                if rdns:
-                    try:
-                        hostname = socket.gethostbyaddr(responder)[0]
-                    except Exception:
-                        pass
-                hop.ip       = responder
-                hop.hostname = hostname
-                if resp.haslayer(ICMP) and resp[ICMP].type == 0:
-                    hop.status = HopStatus.TARGET
-                else:
-                    hop.status = HopStatus.RESPONDING
-                hop.add_rtt(rtt)
-                responded = True
-                break
-            except Exception:
-                pass
-        if not responded:
-            result.probes_sent += retries + 1
-        result.hops[ttl] = hop
-        if responded:
-            _print_hop_live(hop)
-        else:
-            _print_hop_timeout(ttl)
-        if hop.status == HopStatus.TARGET:
-            break
-    result.end_time = time.time()
-    return result
+    number, sequence = random.randrange(1, 65536), iter(range(1, 65536))
+    return _simple_trace(result, lambda: ICMP(id=number, seq=next(sequence)), timeout, rdns)
 
-
-# ═══════════════════════════════════════════════════════════════════════════
-#   UDP TRACE
-# ═══════════════════════════════════════════════════════════════════════════
 
 def udp_trace(target_ip: str, iface: str, start_port: int = 33434,
               max_ttl: int = 30, timeout: float = 2.0,
               retries: int = 2, rdns: bool = True) -> TraceResult:
-    result = TraceResult(
-        target=target_ip, target_ip=target_ip,
-        port=start_port, iface=iface, mode=TraceMode.UDP,
-        start_time=time.time()
-    )
+    result = TraceResult(target=target_ip, target_ip=target_ip, port=start_port, iface=iface, mode=TraceMode.UDP,
+                         start_time=time.time(), retries=retries, max_ttl=max_ttl)
     section("Live Hop Table  (UDP mode)")
     _print_hop_header()
-    dport = start_port
-    for ttl in range(1, max_ttl + 1):
-        hop = HopInfo(ttl=ttl, ip="*", status=HopStatus.TIMEOUT)
-        hop.pkts_sent = retries + 1
-        responded = False
-        for _ in range(retries + 1):
+    source, port = random.randrange(40000, 60000), iter(range(start_port, 65536))
+    return _simple_trace(result, lambda: UDP(sport=source, dport=next(port)), timeout, rdns)
+
+
+class ProbeEngine:
+    """Probes inside an established TCP session.
+
+    Each probe repeats the byte before the next one that the session will send.
+    A firewall sees traffic of the session; the target acknowledges the old
+    byte and throws it away, so the session itself is not disturbed."""
+
+    def __init__(self, sniffer: SessionSniffer, result: TraceResult, timeout: float = 3.0, rdns: bool = True):
+        self.sniffer  = sniffer
+        self.sess     = sniffer.session
+        self.result   = result
+        self.timeout  = timeout
+        self.rdns     = rdns
+        self._sent:   Dict[int, Tuple[HopInfo, float]] = {}
+        self._hop:    Optional[HopInfo] = None
+        self._lock    = threading.Lock()
+        self._answer  = threading.Event()
+        self._socket  = _open_socket(result.iface)
+
+    def _send(self, hop: HopInfo, number: int) -> None:
+        s = self.sess
+        packet = (IP(src=s.src_ip, dst=s.dst_ip, ttl=hop.ttl, id=number) /
+                  TCP(sport=s.src_port, dport=s.dst_port, seq=(s.seq - 1) % 2**32, ack=s.ack,
+                      flags="PA", window=s.window) / Raw(b"\0"))
+        hop.pkts_sent += 1
+        with self._lock:            # the answer waits until the probe is noted
+            self._socket.send(packet)
+            self._sent[number] = (hop, float(packet.sent_time))
+
+    def _receive(self, pkt) -> None:
+        if not pkt.haslayer(IP):
+            return
+        now, ip = float(pkt.time), pkt[IP]
+        with self._lock:
+            if pkt.haslayer(ICMP) and pkt.haslayer(IPerror):
+                inner = pkt[IPerror]
+                if inner.dst != self.sess.dst_ip or inner.id not in self._sent:
+                    return
+                hop, sent = self._sent.pop(inner.id)
+                hop.add_answer(ip.src, max(0.0, (now - sent) * 1000), _status_of(pkt, self.sess.dst_ip))
+            elif pkt.haslayer(TCP) and self._hop:
+                tcp = pkt[TCP]
+                length = ip.len - ip.ihl * 4 - tcp.dataofs * 4
+                if (ip.src, tcp.sport, tcp.dport) != (self.sess.dst_ip, self.sess.dst_port, self.sess.src_port) \
+                        or length or int(tcp.flags) & 0x17 != 0x10:
+                    return
+                # an acknowledgement answers the oldest probe of this hop
+                mine = [n for n, (hop, _) in self._sent.items() if hop is self._hop]
+                if not mine:
+                    return
+                hop, sent = self._sent.pop(mine[0])
+                hop.add_answer(ip.src, max(0.0, (now - sent) * 1000), HopStatus.TARGET)
+            else:
+                return
+        self._answer.set()
+
+    def run(self) -> TraceResult:
+        section("Live Hop Table  (TCP mode)")
+        _print_hop_header()
+        result, ids, ready = self.result, _Identities(), threading.Event()
+        listener = AsyncSniffer(iface=result.iface, prn=self._receive, store=False, started_callback=ready.set,
+                                filter=f"icmp or (tcp and src host {self.sess.dst_ip} and port {self.sess.dst_port})")
+        listener.start()
+        ready.wait(10)
+        try:
+            for ttl in range(1, result.max_ttl + 1):
+                if self.sess.state != 3:
+                    result.notes = "the session was closed during the trace"
+                    warn("The TCP session was closed — trace ends here")
+                    break
+                hop = result.hops[ttl] = HopInfo(ttl=ttl, ip="*", status=HopStatus.TIMEOUT)
+                self._hop = hop
+                for _ in range(result.retries + 1):
+                    self._send(hop, ids.next())
+                    time.sleep(random.uniform(0.05, 0.15))
+                deadline = time.time() + self.timeout
+                while hop.pkts_recv < hop.pkts_sent and time.time() < deadline:
+                    self._answer.wait(0.05)
+                    self._answer.clear()
+                self._hop = None
+                if _finish_hop(result, hop, self.rdns):
+                    break
+        except KeyboardInterrupt:
+            _interrupted(result)
+        finally:
+            self._socket.close()
             try:
-                pkt  = IP(dst=target_ip, ttl=ttl) / UDP(dport=dport)
-                t0   = time.time()
-                resp = sr1(pkt, iface=iface, timeout=timeout, verbose=0)
-                dport += 1
-                if resp is None:
-                    continue
-                rtt       = (time.time() - t0) * 1000
-                result.probes_sent += 1
-                result.probes_recv += 1
-                responder = resp[IP].src
-                hostname: Optional[str] = None
-                if rdns:
-                    try:
-                        hostname = socket.gethostbyaddr(responder)[0]
-                    except Exception:
-                        pass
-                hop.ip       = responder
-                hop.hostname = hostname
-                # ICMP port-unreachable = target reached
-                if resp.haslayer(ICMP) and resp[ICMP].type == 3:
-                    hop.status = HopStatus.TARGET
-                else:
-                    hop.status = HopStatus.RESPONDING
-                hop.add_rtt(rtt)
-                responded = True
-                break
-            except Exception:
+                listener.stop()
+            except Exception:       # it has ended by itself
                 pass
-        if not responded:
-            result.probes_sent += retries + 1
-        result.hops[ttl] = hop
-        if responded:
-            _print_hop_live(hop)
+        result.end_time = time.time()
+        return result
+
+
+def tcp_trace(target_ip: str, port: int, iface: str, max_ttl: int = 30, timeout: float = 3.0, retries: int = 2,
+              rdns: bool = True, wait_for_user: float = 0) -> TraceResult:
+    """Trace inside a TCP session: one of the user if wait_for_user is a number
+    of seconds, else one that is opened here. Raises OSError."""
+    sniffer = SessionSniffer(target_ip, port, iface)
+    sniffer.start()
+    own = None
+    try:
+        if wait_for_user:
+            stop_ev = threading.Event()
+            sp = threading.Thread(target=_spinner, args=("Waiting for a TCP handshake…", stop_ev), daemon=True)
+            sp.start()
+            try:
+                sess = sniffer.wait_established(wait_for_user)
+            finally:
+                stop_ev.set()
+                sp.join()
         else:
-            _print_hop_timeout(ttl)
-        if hop.status == HopStatus.TARGET:
-            break
-    result.end_time = time.time()
-    return result
+            own  = socket.create_connection((target_ip, port), timeout=10)
+            sess = sniffer.wait_established(5)
+        if not sess:
+            raise OSError(f"no TCP session to port {port} seen on {iface}")
+        ok(f"Session {sess.src_ip}:{sess.src_port} → {sess.dst_ip}:{sess.dst_port}")
+        result = TraceResult(target=target_ip, target_ip=target_ip, port=port, iface=iface, mode=TraceMode.TCP,
+                             start_time=time.time(), retries=retries, max_ttl=max_ttl)
+        return ProbeEngine(sniffer, result, timeout, rdns).run()
+    finally:
+        sniffer.stop()
+        if own:
+            own.close()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -939,9 +942,9 @@ def _print_hop_header():
 def _print_hop_live(hop: HopInfo):
     rclr = rtt_color(hop.rtt_avg)
     lclr = loss_color(hop.loss)
-    icon = "★" if hop.status == HopStatus.TARGET else "●"
-    iclr = C.GREEN + C.BOLD if hop.status == HopStatus.TARGET else C.CYAN
-    jit  = f"{hop.jitter:7.2f} ms" if hop.jitter else "    --- ms"
+    icon = {HopStatus.TARGET: "★", HopStatus.FILTERED: "✘"}.get(hop.status, "●")
+    iclr = {HopStatus.TARGET: C.GREEN + C.BOLD, HopStatus.FILTERED: C.RED}.get(hop.status, C.CYAN)
+    jit  = f"{hop.jitter:7.2f} ms" if len(hop.rtt_samples) > 1 else "    --- ms"
     hn   = c(f" {hop.hostname[:28]}", C.DIM) if hop.hostname else ""
     print("  " + c(icon, iclr) + "  " +
           c(f"{hop.ttl:<4}", C.WHITE) + " " +
@@ -970,6 +973,8 @@ def display_hops(result: TraceResult):
             _print_hop_timeout(ttl)
         else:
             _print_hop_live(hop)
+            if hop.other_ips:
+                print("  " + c("│", C.YELLOW) + "         " + c(f"  ↳ also {', '.join(hop.other_ips)}", C.DIM))
             if hop.hostname:
                 hn_line = "         " + c(f"  ↳ {hop.hostname}", C.DIM)
                 print("  " + c("│", C.YELLOW) + hn_line)
@@ -977,20 +982,21 @@ def display_hops(result: TraceResult):
                 org_line = "         " + c(f"  ↳ {hop.asn}  {hop.org}", C.DIM)
                 print("  " + c("│", C.YELLOW) + org_line)
             if hop.country:
-                geo_line = "         " + c(f"  ↳ {hop.city or ''}  {hop.country}", C.DIM)
+                geo_line = "         " + c(f"  ↳ registered in {hop.country}", C.DIM)
                 print("  " + c("│", C.YELLOW) + geo_line)
 
 
 def display_summary(result: TraceResult):
     section("Trace Summary")
-    row("Target",       f"{result.target} ({result.target_ip})")
+    row("Destination",  f"{result.target} ({result.target_ip})")
     row("Mode",         result.mode.value.upper(), val_color=C.CYAN)
-    row("Port",         str(result.port) if result.port else "ICMP")
+    row("Port",         str(result.port) if result.port else "—")
     row("Interface",    result.iface)
     row("Started",      datetime.fromtimestamp(result.start_time)
                              .strftime("%Y-%m-%d %H:%M:%S"))
     row("Duration",     f"{result.duration:.2f} s")
     row("Total hops",   str(result.total_hops), val_color=C.CYAN)
+    row("Target",       "reached" if result.reached else "not reached", val_color=C.GREEN if result.reached else C.ORANGE)
     row("Avg RTT",
         f"{result.avg_rtt:.2f} ms" if result.avg_rtt else "—",
         val_color=rtt_color(result.avg_rtt))
@@ -1020,45 +1026,127 @@ def display_summary(result: TraceResult):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+#   HTML REPORT PARTS
+# ═══════════════════════════════════════════════════════════════════════════
+SEVERITY_HEX = {"critical": "#a01c1c", "high": "#d03b3b", "medium": "#d9822b",
+                "low": "#c9a227", "info": "#8a8984", "good": "#2e9e4f"}
+
+HTML_STYLE = """
+:root{--bg:#f4f4f2;--surface:#fcfcfb;--ink:#0b0b0b;--ink2:#52514e;--muted:#6f6e69;--line:#e2e1dc;--brand:#0e7c86;--chip:#efeeea}
+@media (prefers-color-scheme:dark){:root{--bg:#111110;--surface:#1a1a19;--ink:#f0efec;--ink2:#c3c2b7;--muted:#98978f;--line:#2e2e2b;--brand:#3fc1cc;--chip:#262624}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1180px;margin:0 auto;padding:24px 16px 48px}h1{margin:0;font-size:22px}h1 span{color:var(--brand)}
+h2{font-size:16px;margin:26px 0 10px}.meta{color:var(--ink2);font-size:13px;margin:6px 0 20px}.meta b{color:var(--ink)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.tile,.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.tile .k{color:var(--ink2);font-size:12px}.tile .v{font-size:26px;font-weight:650;font-variant-numeric:tabular-nums}.tile .s{color:var(--muted);font-size:12px}
+.bar{display:grid;grid-template-columns:110px 1fr 48px;align-items:center;gap:10px;margin:6px 0;font-size:13px}
+.bar i{display:block;height:12px;border-radius:0 4px 4px 0;background:var(--brand);min-width:2px}.bar b{text-align:right;font-weight:400;font-variant-numeric:tabular-nums}
+.tools{display:flex;gap:8px;margin-bottom:10px}.tools input{flex:1;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit}
+.wrap{overflow-x:auto;background:var(--surface);border:1px solid var(--line);border-radius:10px}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--ink2);font-weight:600;white-space:nowrap}table.sort th{cursor:pointer;user-select:none}tr:last-child td{border-bottom:0}
+td.n{white-space:nowrap;font-variant-numeric:tabular-nums}td.b{font-family:ui-monospace,Consolas,monospace;font-size:12px;overflow-wrap:anywhere;min-width:220px}
+.chip{display:inline-flex;align-items:center;gap:6px;background:var(--chip);border-radius:12px;padding:2px 9px;font-size:12px;margin:0 4px 4px 0}
+.chip::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--c);flex:none}
+.path{margin:8px 0;line-height:2}.path b{background:var(--chip);border-radius:8px;padding:3px 8px;font-weight:500}.path i{font-style:normal;color:var(--muted);font-size:12px;margin:0 4px}
+details{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:10px 16px;margin:8px 0}summary{cursor:pointer;font-weight:600}details p{margin:8px 0}
+footer{color:var(--muted);font-size:12px;margin-top:26px}
+@media print{.tools{display:none}body{background:#fff}}
+"""
+
+HTML_SCRIPT = """
+document.querySelectorAll('table.sort').forEach(function(t){var b=t.tBodies[0];
+t.querySelectorAll('th').forEach(function(h,i){var up=false;h.addEventListener('click',function(){up=!up;
+Array.from(b.rows).sort(function(x,y){var c=x.cells[i].textContent.localeCompare(y.cells[i].textContent,undefined,{numeric:true});return up?c:-c})
+.forEach(function(r){b.appendChild(r)})})})});
+var q=document.getElementById('q');if(q)q.addEventListener('input',function(){var s=q.value.toLowerCase();
+document.querySelectorAll('table.find tbody tr, details.find').forEach(function(r){r.style.display=r.textContent.toLowerCase().indexOf(s)<0?'none':''})});
+"""
+
+
+def html_page(tool, version, credit, title, meta, body, note=""):
+    """Complete page. meta: (label, value) pairs; body: ready HTML."""
+    e = html.escape
+    info = "<br>".join(f"{e(str(k))}: <b>{e(str(v))}</b>" for k, v in meta)
+    return (f'<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f"<title>{e(tool)} — {e(title)}</title><style>{HTML_STYLE}</style></head><body><main>\n"
+            f'<h1><span>{e(tool)}</span> — {e(title)}</h1><div class="meta">{info}</div>\n{body}\n'
+            f"<footer>{e(tool)} {e(version)} · {e(credit)}{' — ' + e(note) if note else ''}</footer>\n"
+            f"</main><script>{HTML_SCRIPT}</script></body></html>\n")
+
+
+def html_tiles(tiles):
+    """tiles: (label, value, note)."""
+    return '<section class="tiles">' + "".join(
+        f'<div class="tile"><div class="k">{html.escape(str(k))}</div><div class="v">{html.escape(str(v))}</div>'
+        f'<div class="s">{html.escape(str(s))}</div></div>' for k, v, s in tiles) + "</section>\n"
+
+
+def html_bars(title, pairs, top=None):
+    """Bar per (label, number); top is the full-width value."""
+    top = top or max([n for _, n in pairs] or [1]) or 1
+    return f'<h2>{html.escape(title)}</h2><div class="card">' + "".join(
+        f'<div class="bar"><span>{html.escape(str(k))}</span><span>'
+        + (f'<i style="width:{n * 100 / top:.1f}%"></i>' if n else "") + f"</span><b>{n:g}</b></div>"
+        for k, n in pairs) + "</div>\n"
+
+
+def html_chip(text, severity="info"):
+    return (f'<span class="chip" style="--c:{SEVERITY_HEX.get(severity, SEVERITY_HEX["info"])}">'
+            f"{html.escape(str(text))}</span>")
+
+
+def html_table(headers, rows, find=False):
+    """rows: cells as text, or (html, css class) for ready HTML."""
+    def cell(c):
+        return f'<td class="{c[1]}">{c[0]}</td>' if isinstance(c, tuple) else f"<td>{html.escape(str(c))}</td>"
+    return (f'<div class="wrap"><table class="sort{" find" if find else ""}"><thead><tr>'
+            + "".join(f"<th>{html.escape(h)}</th>" for h in headers) + "</tr></thead><tbody>"
+            + "".join("<tr>" + "".join(cell(c) for c in r) + "</tr>\n" for r in rows)
+            + "</tbody></table></div>\n")
+
+
+def html_search(placeholder):
+    return (f'<div class="tools"><input id="q" type="search" placeholder="{html.escape(placeholder)}" '
+            f'aria-label="Filter"></div>\n')
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 #   EXPORT
 # ═══════════════════════════════════════════════════════════════════════════
 
 def atomic_write(path: str, text: str):
-    d  = os.path.dirname(os.path.abspath(path)) or "."
-    os.makedirs(d, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp_")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.remove(tmp)
-        except Exception:
-            pass
-        raise
+    """Write a report; the folder is created when it is missing."""
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
 
 
 def export_json(result: TraceResult, path: str):
-    atomic_write(path, json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+    atomic_write(path, json.dumps(result.to_dict(), indent=2, ensure_ascii=False) + "\n")
+
+
+def csv_text(header: List[str], rows: List[List[Any]]) -> str:
+    buf = io.StringIO()
+    w   = csv.writer(buf)
+    w.writerow(header)
+    # a spreadsheet must not run a host name as a formula
+    w.writerows(["'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@") else v for v in r] for r in rows)
+    return buf.getvalue()
 
 
 def export_csv(result: TraceResult, path: str):
-    buf = io.StringIO()
-    w   = csv.writer(buf)
-    w.writerow(["TTL","IP","Hostname","ASN","Org","Country","City",
-                "RTTmin_ms","RTTavg_ms","RTTmax_ms","Jitter_ms",
-                "Loss_pct","PktsSent","PktsRecv","Status"])
-    for ttl, h in sorted(result.hops.items()):
-        w.writerow([
-            ttl, h.ip, h.hostname or "", h.asn or "", h.org or "",
-            h.country or "", h.city or "",
-            round(h.rtt_min, 3) if h.rtt_min != float("inf") else "",
-            round(h.rtt_avg, 3), round(h.rtt_max, 3),
-            round(h.jitter, 3), round(h.loss, 2),
-            h.pkts_sent, h.pkts_recv, h.status.value
-        ])
-    atomic_write(path, buf.getvalue())
+    atomic_write(path, csv_text(
+        ["TTL","IP","Hostname","ASN","Org","Country",
+         "RTTmin_ms","RTTavg_ms","RTTmax_ms","Jitter_ms",
+         "Loss_pct","PktsSent","PktsRecv","Status","OtherIPs"],
+        [[h["ttl"], h["ip"], h["hostname"] or "", h["asn"] or "", h["org"] or "", h["country"] or "",
+          "" if h["rtt_min_ms"] is None else h["rtt_min_ms"], h["rtt_avg_ms"], h["rtt_max_ms"], h["jitter_ms"],
+          h["loss_pct"], h["pkts_sent"], h["pkts_recv"], h["status"], " ".join(h["other_ips"])]
+         for h in result.to_dict()["hops"]]))
 
 
 def export_txt(result: TraceResult, path: str):
@@ -1069,11 +1157,11 @@ def export_txt(result: TraceResult, path: str):
         f"{'=' * 60}",
         f"Target     : {d['target']} ({d['target_ip']})",
         f"Mode       : {d['mode'].upper()}",
-        f"Port       : {d['port'] or 'ICMP'}",
+        f"Port       : {d['port'] or '-'}",
         f"Interface  : {d['interface']}",
         f"Generated  : {d['generated']}",
         f"Duration   : {d['duration_s']} s",
-        f"Hops       : {d['total_hops']}",
+        f"Hops       : {d['total_hops']}, target {'reached' if d['reached'] else 'not reached'}",
         f"Probes     : {d['probes_sent']} sent / {d['probes_recv']} recv",
         f"Success    : {d['success_pct']}%",
         "",
@@ -1092,126 +1180,33 @@ def export_txt(result: TraceResult, path: str):
         )
     lines += ["", "─" * 80,
               f"  Generated by {TOOL_NAME} {VERSION} — {WEBSITE}"]
-    atomic_write(path, "\n".join(lines))
+    atomic_write(path, "\n".join(lines) + "\n")
 
 
 def export_html(result: TraceResult, path: str):
-    d    = result.to_dict()
-    rows = ""
-    for h in d["hops"]:
-        rtt  = f"{h['rtt_avg_ms']:.2f}" if h['rtt_avg_ms'] else "*"
-        jit  = f"{h['jitter_ms']:.2f}"  if h['jitter_ms']  else "—"
-        loss = f"{h['loss_pct']:.1f}"
-        hn   = h["hostname"] or "—"
-        org  = f"{h.get('asn','')} {h.get('org','')}".strip() or "—"
-        geo  = " ".join(filter(None, [h.get("city"), h.get("country")])) or "—"
-        st   = h["status"]
-        row_cls = "target" if st == "target" else ("timeout" if st == "timeout" else "")
-        rows += (
-            f"<tr class='{row_cls}'>"
-            f"<td>{h['ttl']}</td>"
-            f"<td>{h['ip']}</td>"
-            f"<td>{hn}</td>"
-            f"<td>{rtt}</td>"
-            f"<td>{jit}</td>"
-            f"<td>{loss}%</td>"
-            f"<td>{h['pkts_sent']}/{h['pkts_recv']}</td>"
-            f"<td>{org}</td>"
-            f"<td>{geo}</td>"
-            f"<td><span class='badge {st}'>{st}</span></td>"
-            f"</tr>\n"
-        )
-    html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{TOOL_NAME} {VERSION} — Trace Report</title>
-<style>
-:root {{
-  --bg: #0d1117; --bg2: #161b22; --bg3: #21262d;
-  --cyan: #58a6ff; --green: #3fb950; --yellow: #d29922;
-  --orange: #e3642a; --red: #f85149; --dim: #8b949e;
-  --white: #f0f6fc; --border: #30363d;
-}}
-* {{ box-sizing: border-box; margin: 0; padding: 0; }}
-body {{ background: var(--bg); color: var(--white); font-family: 'Segoe UI', monospace; }}
-header {{ background: var(--bg2); border-bottom: 1px solid var(--border);
-          padding: 2rem; display: flex; align-items: center; gap: 2rem; }}
-header h1 {{ font-size: 1.8rem; color: var(--cyan); }}
-header p  {{ color: var(--dim); font-size: .9rem; }}
-.meta {{ display: flex; flex-wrap: wrap; gap: .5rem 2rem; padding: 1.5rem 2rem;
-         background: var(--bg2); border-bottom: 1px solid var(--border); }}
-.meta-item {{ display: flex; flex-direction: column; }}
-.meta-item .label {{ font-size: .7rem; color: var(--dim); text-transform: uppercase; }}
-.meta-item .value {{ font-size: 1rem; color: var(--cyan); font-weight: 600; }}
-.container {{ padding: 2rem; }}
-table {{ width: 100%; border-collapse: collapse; font-size: .85rem; }}
-th {{ background: var(--bg3); color: var(--dim); padding: .5rem .75rem;
-      text-align: left; border-bottom: 2px solid var(--border);
-      font-size: .75rem; text-transform: uppercase; letter-spacing: .05em; }}
-td {{ padding: .45rem .75rem; border-bottom: 1px solid var(--border); }}
-tr:hover {{ background: var(--bg3); }}
-tr.target td:first-child {{ border-left: 3px solid var(--green); }}
-tr.timeout {{ opacity: .4; }}
-.badge {{ font-size: .7rem; padding: .15rem .5rem; border-radius: 9999px; font-weight: 600; }}
-.badge.responding {{ background: #1c3a2a; color: var(--green); }}
-.badge.target     {{ background: #1c3a2a; color: #7ee787; }}
-.badge.timeout    {{ background: #2a1a1a; color: var(--dim); }}
-.badge.unknown    {{ background: var(--bg3); color: var(--dim); }}
-footer {{ text-align: center; padding: 2rem; color: var(--dim); font-size: .8rem;
-          border-top: 1px solid var(--border); }}
-</style>
-</head>
-<body>
-<header>
-  <div>
-    <h1>🦉 {TOOL_NAME} {VERSION}</h1>
-    <p>{WEBSITE} — Advanced TCP Path Tracer</p>
-  </div>
-</header>
-<div class="meta">
-  <div class="meta-item"><span class="label">Target</span>
-    <span class="value">{d['target']} ({d['target_ip']})</span></div>
-  <div class="meta-item"><span class="label">Mode</span>
-    <span class="value">{d['mode'].upper()}</span></div>
-  <div class="meta-item"><span class="label">Port</span>
-    <span class="value">{d['port'] or 'ICMP'}</span></div>
-  <div class="meta-item"><span class="label">Interface</span>
-    <span class="value">{d['interface']}</span></div>
-  <div class="meta-item"><span class="label">Hops</span>
-    <span class="value">{d['total_hops']}</span></div>
-  <div class="meta-item"><span class="label">Duration</span>
-    <span class="value">{d['duration_s']} s</span></div>
-  <div class="meta-item"><span class="label">Success</span>
-    <span class="value">{d['success_pct']}%</span></div>
-  <div class="meta-item"><span class="label">Generated</span>
-    <span class="value">{d['generated']}</span></div>
-</div>
-<div class="container">
-<table>
-<thead>
-  <tr>
-    <th>TTL</th><th>IP Address</th><th>Hostname</th>
-    <th>RTT avg (ms)</th><th>Jitter (ms)</th><th>Loss</th>
-    <th>Pkts S/R</th><th>ASN / Org</th><th>GeoIP</th><th>Status</th>
-  </tr>
-</thead>
-<tbody>
-{rows}
-</tbody>
-</table>
-</div>
-<footer>Generated by {TOOL_NAME} {VERSION} — {WEBSITE} — {d['generated']}</footer>
-</body>
-</html>"""
-    atomic_write(path, html)
+    d = result.to_dict()
+    body = html_tiles([("Hops", d["total_hops"], "target reached" if d["reached"] else "target not reached"),
+                       ("Average RTT", f"{d['avg_rtt_ms']:g} ms", ""),
+                       ("Answers", f"{d['success_pct']:g}%", f"{d['probes_recv']} of {d['probes_sent']} probes"),
+                       ("Mode", d["mode"].upper(), f"port {d['port']}" if d["port"] else d["interface"])])
+    bars = [(f"{h['ttl']}  {h['ip']}", h["rtt_avg_ms"]) for h in d["hops"] if h["pkts_recv"]]
+    if bars:
+        body += html_bars("Round-trip time per hop (ms)", bars).replace(
+            'class="bar"', 'class="bar" style="grid-template-columns:170px 1fr 70px"')
+    kinds = {"target": "good", "responding": "low", "filtered": "high"}
+    body += "<h2>Hops</h2>" + html_table(
+        ["TTL", "Address", "Host name", "Network", "Country", "RTT avg", "Jitter", "Loss", "Status"],
+        [[(str(h["ttl"]), "n"), (html.escape(", ".join([h["ip"], *h["other_ips"]])), "n"), h["hostname"] or "",
+          f"{h['asn'] or ''} {h['org'] or ''}".strip(), h["country"] or "",
+          f"{h['rtt_avg_ms']:.2f} ms" if h["pkts_recv"] else "", f"{h['jitter_ms']:.2f} ms" if h["pkts_recv"] > 1 else "",
+          f"{h['loss_pct']:g}%", (html_chip(h["status"], kinds.get(h["status"], "info")), "n")] for h in d["hops"]])
+    atomic_write(path, html_page(TOOL_NAME, VERSION, f"{DEVELOPER} · {WEBSITE}", f"path to {d['target']}", [
+        ("Address", d["target_ip"]), ("Generated", d["generated"].replace("T", " "))], body, d["notes"]))
 
 
 def export_xml(result: TraceResult, path: str):
-    d = result.to_dict()
-    def esc(v: Any) -> str:
-        return str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    d   = result.to_dict()
+    esc = lambda v: html.escape(" ".join(v) if isinstance(v, list) else str(v))
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         f'<trace tool="{esc(TOOL_NAME)}" version="{esc(VERSION)}" '
@@ -1244,6 +1239,7 @@ def export_xml(result: TraceResult, path: str):
 
 
 def export_result(result: TraceResult, path: str):
+    path = str(path)
     if   path.endswith(".json"): export_json(result, path)
     elif path.endswith(".csv"):  export_csv(result, path)
     elif path.endswith(".html"): export_html(result, path)
@@ -1255,28 +1251,33 @@ def export_result(result: TraceResult, path: str):
 #   AS / ORG LOOKUP  (via whois)
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _asn_lookup(ip: str) -> Tuple[Optional[str], Optional[str]]:
-    """Best-effort ASN lookup via Team Cymru whois."""
+def _asn_lookup(ip: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """(AS number, organisation, country of registration) from Team Cymru."""
+    if not ipaddress.ip_address(ip).is_global:
+        return None, None, None
     try:
-        import socket as _s
-        with _s.socket(_s.AF_INET, _s.SOCK_STREAM) as sock:
-            sock.settimeout(4)
-            sock.connect(("whois.cymru.com", 43))
-            sock.sendall(f" -f {ip}\n".encode())
+        with socket.create_connection(("whois.cymru.com", 43), timeout=4) as sock:
+            sock.sendall(f" -v -f {ip}\n".encode())
             data = b""
             while True:
                 chunk = sock.recv(1024)
                 if not chunk:
                     break
                 data += chunk
-        parts = data.decode(errors="ignore").strip().split("|")
-        if len(parts) >= 3:
-            asn  = parts[0].strip()
-            org  = parts[2].strip()
-            return (f"AS{asn}" if asn.isdigit() else asn) or None, org or None
-    except Exception:
-        pass
-    return None, None
+        # AS | IP | prefix | country | registry | allocated | name
+        parts = [p.strip() for p in printable(data.decode(errors="replace").strip()).split("|")]
+    except OSError:
+        return None, None, None
+    if len(parts) < 7 or parts[0] in ("", "NA"):
+        return None, None, None
+    return f"AS{parts[0]}", parts[6] or None, parts[3] or None
+
+
+def add_networks(result: TraceResult) -> None:
+    hops = [h for h in result.hops.values() if h.ip != "*"]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for hop, found in zip(hops, pool.map(_asn_lookup, [h.ip for h in hops])):
+            hop.asn, hop.org, hop.country = found
 
 
 def module_as_lookup():
@@ -1285,65 +1286,170 @@ def module_as_lookup():
     if not result:
         warn("No trace results — run a trace first"); return
     section("Querying Team Cymru Whois")
+    add_networks(result)
     for ttl, hop in sorted(result.hops.items()):
-        if hop.ip in ("*", "") or hop.status == HopStatus.TIMEOUT:
+        if hop.ip == "*":
             continue
-        stop_ev = threading.Event()
-        sp = threading.Thread(target=_spinner,
-                              args=(f"TTL {ttl}  {hop.ip}", stop_ev), daemon=True)
-        sp.start()
-        asn, org = _asn_lookup(hop.ip)
-        stop_ev.set(); sp.join()
-        hop.asn = asn
-        hop.org = org
-        tag = f"{asn}  {org}" if asn else "—"
+        tag = f"{hop.asn}  {hop.org or ''}" if hop.asn else "—"
         print("  " + c(f"TTL {ttl:<3}", C.WHITE) + "  " +
               c(f"{hop.ip:<18}", C.CYAN) + c(tag, C.YELLOW))
     ok("AS lookup complete — data stored in last trace result")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+#   COMPARISON OF TWO TRACES
+# ═══════════════════════════════════════════════════════════════════════════
+def load_trace(path: str) -> Dict[str, Any]:
+    """A trace saved as JSON; raises ValueError with the reason."""
+    try:
+        doc = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except OSError as e:
+        raise ValueError(f"cannot read {path}: {e.strerror or e}") from e
+    except ValueError as e:
+        raise ValueError(f"{path}: not valid JSON") from e
+    if not isinstance(doc, dict) or doc.get("tool") != TOOL_NAME or not isinstance(doc.get("hops"), list):
+        raise ValueError(f"{path}: not a trace saved by {TOOL_NAME}")
+    return doc
+
+
+def _end_of(d: Dict[str, Any]) -> Optional[int]:
+    """TTL of the target, None when it was not reached."""
+    return next((h["ttl"] for h in d["hops"] if h["status"] == "target"), None)
+
+
+def compare_traces(old: Dict[str, Any], new: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """One row per TTL. A hop is changed when none of its routers answered in
+    the other trace; a silent hop proves nothing."""
+    a, b = ({h["ttl"]: h for h in d["hops"]} for d in (old, new))
+    rows = []
+    for ttl in sorted(a.keys() | b.keys()):
+        x, y = a.get(ttl), b.get(ttl)
+        ips = [set() if h is None else {h["ip"], *h.get("other_ips", [])} - {"*"} for h in (x, y)]
+        ends = [_end_of(d) for d in (old, new)]
+        if ips[0] and ips[1]:
+            change = "" if ips[0] & ips[1] else "changed"
+        elif ips[1] and ends[0] and ttl > ends[0]:
+            change = "added"
+        elif ips[0] and ends[1] and ttl > ends[1]:
+            change = "removed"
+        else:
+            change = "silent" if ips[0] or ips[1] else ""
+        rows.append({
+            "ttl": ttl, "change": change,
+            "old": ", ".join(sorted(ips[0])) or "*", "new": ", ".join(sorted(ips[1])) or "*",
+            "old_rtt_ms": x["rtt_avg_ms"] if x and ips[0] else None, "new_rtt_ms": y["rtt_avg_ms"] if y and ips[1] else None})
+    return rows
+
+
+def comparison_changes(old: Dict[str, Any], new: Dict[str, Any], rows: List[Dict[str, Any]]) -> List[str]:
+    """What is really different, in words."""
+    out = [f"hop {r['ttl']}: {r['old']} → {r['new']}" for r in rows if r["change"] == "changed"]
+    ends = [_end_of(d) for d in (old, new)]
+    if None in ends:
+        if ends[0] != ends[1]:
+            out.append("target is reached now" if ends[1] else "target is not reached any more")
+    elif ends[0] != ends[1]:
+        out.append(f"target is {ends[1]} hops away, before {ends[0]}")
+    return out
+
+
+def show_comparison(old: Dict[str, Any], new: Dict[str, Any], output: str = "") -> int:
+    """Print and save; returns the exit status (3 = the path changed)."""
+    rows    = compare_traces(old, new)
+    changes = comparison_changes(old, new, rows)
+    ms      = lambda v: "" if v is None else f"{v:.1f} ms"
+    section(f"Path to {new['target']}  —  {old['generated'][:16]}  →  {new['generated'][:16]}")
+    print("  " + c(f"{'TTL':<5}{'Old':<34}{'New':<34}{'RTT':<22}", C.DIM))
+    colors = {"changed": C.ORANGE, "added": C.GREEN, "removed": C.RED, "silent": C.DIM}
+    for r in rows:
+        print("  " + c(f"{r['ttl']:<5}{r['old']:<34}{r['new']:<34}{ms(r['old_rtt_ms']) + ' → ' + ms(r['new_rtt_ms']):<22}{r['change']}",
+                       colors.get(r["change"], C.WHITE)))
+    print()
+    for text in changes:
+        warn(text)
+    if not changes:
+        ok("Same path")
+    if (old["mode"], old["port"]) != (new["mode"], new["port"]):
+        nfo("The traces used different modes or ports; routers may treat them differently.")
+    if output:
+        kind = Path(output).suffix.lower()
+        doc = {"tool": TOOL_NAME, "version": VERSION, "target": new["target"], "old": old["generated"],
+               "new": new["generated"], "changes": changes, "hops": rows}
+        if kind == ".json":
+            text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+        elif kind == ".csv":
+            text = csv_text(["TTL", "Old", "New", "Old_ms", "New_ms", "Change"],
+                            [[r["ttl"], r["old"], r["new"], r["old_rtt_ms"], r["new_rtt_ms"], r["change"]] for r in rows])
+        elif kind == ".html":
+            sev  = {"changed": "medium", "added": "good", "removed": "high"}
+            body = "<h2>Result</h2>" + "".join(f"<p>{html.escape(t)}</p>" for t in changes or ["Same path"])
+            body += "<h2>Hops</h2>" + html_table(["TTL", "Old", "New", "Old RTT", "New RTT", "Change"], [
+                [(str(r["ttl"]), "n"), r["old"], r["new"], ms(r["old_rtt_ms"]), ms(r["new_rtt_ms"]),
+                 (html_chip(r["change"], sev.get(r["change"], "info")) if r["change"] else "", "n")] for r in rows])
+            text = html_page(TOOL_NAME, VERSION, f"{DEVELOPER} · {WEBSITE}", f"comparison — {new['target']}",
+                             [("Older", old["generated"]), ("Newer", new["generated"])], body)
+        else:
+            text = "\n".join([f"{TOOL_NAME} {VERSION} — comparison of two traces to {new['target']}", ""] + (changes or ["Same path"])
+                             + [""] + [f"{r['ttl']:<5}{r['old']:<34}{r['new']:<34}{r['change']}" for r in rows]) + "\n"
+        atomic_write(output, text)
+        ok(f"Saved → {output}")
+    return 3 if changes else 0
+
+
+def module_compare():
+    print_header("Compare Two Traces", "Where the path has changed")
+    nfo("Both files are JSON files saved by OTraceX")
+    try:
+        old, new = (load_trace(ask(f"{name} trace").strip("'\"")) for name in ("Older", "Newer"))
+        output = ask("Save as (.html .json .csv .txt, blank for none)")
+        show_comparison(old, new, output)
+    except (ValueError, OSError) as e:
+        err(str(e))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 #   PING SWEEP
 # ═══════════════════════════════════════════════════════════════════════════
+def ping_sweep(net, timeout: float = 1.0, iface: str = "") -> List[Tuple[str, float]]:
+    """(address, milliseconds) of the hosts that answer; 256 are asked at once."""
+    alive, hosts = [], [str(h) for h in net.hosts()] or [str(net.network_address)]
+    number = random.randrange(1, 65536)
+    sock   = _open_socket(iface or route_iface(hosts[0]))
+    try:
+        for start in range(0, len(hosts), 256):
+            probes = [IP(dst=ip) / ICMP(id=number, seq=i) for i, ip in enumerate(hosts[start:start + 256])]
+            alive += [(got[IP].src, rtt) for _, got, rtt in _ask_all(sock, probes, timeout, 0.002)
+                      if got.haslayer(ICMP) and got[ICMP].type == 0]
+    finally:
+        sock.close()
+    return sorted(alive, key=lambda x: ipaddress.ip_address(x[0]))
+
+
+def parse_range(text: str):
+    """Network for a sweep; raises ValueError."""
+    net = ipaddress.ip_network(text, strict=False)
+    if net.version != 4 or net.num_addresses > 65536:
+        raise ValueError("an IPv4 range of at most 65536 addresses (/16)")
+    return net
+
+
+def show_sweep(net, timeout: float, iface: str = "") -> None:
+    section(f"Sweeping {net}")
+    alive = ping_sweep(net, timeout, iface)
+    for ip_s, rtt in alive:
+        print("  " + c("●", C.GREEN) + "  " + c(ip_s.ljust(18), C.CYAN) + c(f"{rtt:.2f} ms", rtt_color(rtt)))
+    ok(f"Up: {len(alive)}   Total: {sum(1 for _ in net.hosts())}")
+
 
 def module_ping_sweep():
     print_header("Ping Sweep", "ICMP reachability of a network range")
-    if not SCAPY_OK:  err("Scapy required"); return
-    if os.geteuid() != 0: err("Root required"); return
-
-    cidr = ask("CIDR range (e.g. 192.168.1.0/24)", "").strip()
-    if not cidr:
-        err("No range specified"); return
+    if not _can_probe():
+        return
     try:
-        net = ipaddress.ip_network(cidr, strict=False)
+        net = parse_range(ask("CIDR range (e.g. 192.168.1.0/24)"))
     except ValueError as exc:
-        err(f"Invalid CIDR: {exc}"); return
-
-    hosts   = list(net.hosts())
-    timeout = ask_float("Timeout per host (s)", 0.5)
-    section(f"Sweeping {len(hosts)} hosts in {cidr}")
-    alive, dead = [], []
-    for idx, ip in enumerate(hosts):
-        ip_s = str(ip)
-        pkt  = IP(dst=ip_s) / ICMP()
-        try:
-            resp = sr1(pkt, timeout=timeout, verbose=0)
-        except Exception:
-            resp = None
-        if resp and resp.haslayer(ICMP) and resp[ICMP].type == 0:
-            rtt = 0.0
-            alive.append(ip_s)
-            print("  " + c("[UP]", C.GREEN) + "  " + c(ip_s, C.CYAN))
-        else:
-            dead.append(ip_s)
-            print("  " + c("[--]", C.DIM)   + "  " + c(ip_s, C.DIM), end="\r")
-    print(" " * 60, end="\r")
-    print()
-    ok(f"Up: {len(alive)}   Down: {len(dead)}   Total: {len(hosts)}")
-    if alive:
-        section("Live Hosts")
-        for ip_s in alive:
-            print("  " + c("●", C.GREEN) + "  " + c(ip_s, C.CYAN))
+        err(f"Invalid range: {exc}"); return
+    show_sweep(net, ask_float("Time to wait for answers (s)", 1.0))
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1378,10 +1484,14 @@ def _iface_info(iface: str) -> Tuple[str, str, str]:
         pass
     return state, mac, ip4
 
-def _ask_iface() -> str:
-    ifaces = [i for i in _list_interfaces() if i != "lo"]
-    if not ifaces:
-        return "eth0"
+def route_iface(target_ip: str) -> str:
+    """Interface the system uses for this address."""
+    return str(scapy_conf.route.route(target_ip)[0])
+
+
+def _ask_iface(target_ip: str) -> str:
+    best   = route_iface(target_ip)
+    ifaces = _list_interfaces()
     section("Select Network Interface")
     for i, iface in enumerate(ifaces):
         state, mac, ip4 = _iface_info(iface)
@@ -1392,15 +1502,26 @@ def _ask_iface() -> str:
               c(state.ljust(8), sclr) +
               c(ip4.ljust(20), C.CYAN) +
               c(mac, C.DIM))
-    ch = ask("Interface # or name", ifaces[0])
+    ch = ask("Interface # or name", best)
     if ch.isdigit() and int(ch) < len(ifaces):
         return ifaces[int(ch)]
-    return ch if ch in ifaces else ifaces[0]
+    return ch if ch in ifaces else best
+
+
+def _can_probe() -> bool:
+    if not SCAPY_OK:
+        err("Scapy required — pip install scapy")
+    elif os.geteuid() != 0:
+        err("Root required for raw sockets — sudo OTraceX")
+    else:
+        return True
+    return False
+
 
 def _resolve(target: str) -> Optional[str]:
     try:
         return socket.gethostbyname(target)
-    except Exception:
+    except (OSError, UnicodeError):
         return None
 
 def _ask_save_path(result: TraceResult) -> Tuple[str, str]:
@@ -1452,7 +1573,7 @@ def _ask_save_path(result: TraceResult) -> Tuple[str, str]:
     elif loc_ch == "3":
         path = os.path.join("/tmp", default_name)
     else:
-        path = ask("Full file path", default_name)
+        path = os.path.expanduser(ask("Full file path", default_name))
         # Auto-append extension if missing
         if not path.endswith(f".{ext}"):
             path = path.rstrip("/") + ("" if path.endswith(".") else ".") + ext
@@ -1464,7 +1585,7 @@ def _ask_save_path(result: TraceResult) -> Tuple[str, str]:
 #   MODULES
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _common_trace_config(mode_label: str) -> Tuple[str, str, str, int, float, int, bool]:
+def _common_trace_config(mode_label: str) -> Optional[Tuple[str, str, str, int, float, int, bool]]:
     """Shared configuration prompts. Returns (target, target_ip, iface, max_ttl, timeout, retries, rdns)."""
     section("Configuration")
     target = ask("Target hostname or IP", "").strip()
@@ -1474,7 +1595,7 @@ def _common_trace_config(mode_label: str) -> Tuple[str, str, str, int, float, in
     if not target_ip:
         err(f"Cannot resolve: {target}"); return None
     nfo(f"Resolved → {target_ip}")
-    iface   = _ask_iface()
+    iface   = _ask_iface(target_ip)
     max_ttl = ask_int("Max hops", 30, 1, 64)
     timeout = ask_float("Probe timeout (s)", 3.0 if mode_label == "TCP" else 2.0)
     retries = ask_int("Retries per hop", 2, 0, 10)
@@ -1483,87 +1604,57 @@ def _common_trace_config(mode_label: str) -> Tuple[str, str, str, int, float, in
     return target, target_ip, iface, max_ttl, timeout, retries, rdns
 
 
-def module_start_trace():
-    print_header("TCP Session Trace", "Bypass firewalls via established session injection")
-    if not SCAPY_OK:  err("Scapy required — pip install scapy"); return
-    if os.geteuid() != 0: err("Root required for raw sockets"); return
-
-    cfg = _common_trace_config("TCP")
-    if cfg is None: return
-    target, target_ip, iface, max_ttl, timeout, retries, rdns = cfg
-
-    port = ask_int("Target port", 80, 1, 65535)
-
-    section("Waiting for TCP Session")
-    warn(f"Open a connection now:  nc {target} {port}  OR  curl {target}")
-    nfo("Session detection timeout: 60 s")
-    print()
-
-    sniffer = SessionSniffer(target_ip, port, iface, verbose=False)
-    sniffer.start()
-    stop_ev = threading.Event()
-    sp = threading.Thread(target=_spinner,
-                          args=("Sniffing for TCP handshake…", stop_ev), daemon=True)
-    sp.start()
-    sess = sniffer.wait_established(timeout=60.0)
-    stop_ev.set(); sp.join()
-
-    if not sess:
-        err("No established session detected in 60 s")
-        sniffer.stop(); return
-
-    ok(f"Session {sess.session_id}  "
-       f"{sess.src_ip}:{sess.src_port} → {sess.dst_ip}:{sess.dst_port}")
-
-    result = TraceResult(
-        target=target, target_ip=target_ip,
-        port=port, iface=iface, mode=TraceMode.TCP,
-        start_time=time.time(), retries=retries, max_ttl=max_ttl
-    )
-    engine = ProbeEngine(sess, result, iface,
-                         timeout=timeout, retries=retries, verbose=False, rdns=rdns)
-    result = engine.run(max_ttl=max_ttl)
-    sniffer.stop()
+def _keep(result: TraceResult, target: str) -> TraceResult:
+    result.target = target
     display_hops(result)
     display_summary(result)
     _state["result"] = result
+    return result
+
+
+def module_start_trace():
+    print_header("TCP Session Trace", "Path of an established TCP session")
+    if not _can_probe():
+        return
+    cfg = _common_trace_config("TCP")
+    if cfg is None: return
+    target, target_ip, iface, max_ttl, timeout, retries, rdns = cfg
+    port = ask_int("Target port", 80, 1, 65535)
+    own  = ask("Open the connection here? n = use one of yours [Y/n]", "y").lower() != "n"
+    if not own:
+        warn(f"Open a connection now:  nc {target} {port}")
+        nfo("Session detection timeout: 60 s")
+    try:
+        _keep(tcp_trace(target_ip, port, iface, max_ttl, timeout, retries, rdns, 0 if own else 60.0), target)
+    except OSError as e:
+        err(f"No trace: {e}")
 
 
 def module_quick_trace():
     print_header("Quick Trace — ICMP Mode", "No active session required")
-    if not SCAPY_OK:  err("Scapy required"); return
-    if os.geteuid() != 0: err("Root required"); return
-
+    if not _can_probe():
+        return
     cfg = _common_trace_config("ICMP")
     if cfg is None: return
     target, target_ip, iface, max_ttl, timeout, retries, rdns = cfg
-
-    result = icmp_trace(target_ip, iface,
-                        max_ttl=max_ttl, timeout=timeout,
-                        retries=retries, rdns=rdns)
-    result.target = target
-    display_hops(result)
-    display_summary(result)
-    _state["result"] = result
+    try:
+        _keep(icmp_trace(target_ip, iface, max_ttl, timeout, retries, rdns), target)
+    except OSError as e:
+        err(f"No trace: {e}")
 
 
 def module_udp_trace():
     print_header("UDP Trace Mode", "Probe via UDP datagrams — useful when ICMP is filtered")
-    if not SCAPY_OK:  err("Scapy required"); return
-    if os.geteuid() != 0: err("Root required"); return
-
+    if not _can_probe():
+        return
     cfg = _common_trace_config("UDP")
     if cfg is None: return
     target, target_ip, iface, max_ttl, timeout, retries, rdns = cfg
-
-    start_port = ask_int("Starting UDP destination port", 33434, 1024, 65000)
-    result = udp_trace(target_ip, iface,
-                       start_port=start_port, max_ttl=max_ttl,
-                       timeout=timeout, retries=retries, rdns=rdns)
-    result.target = target
-    display_hops(result)
-    display_summary(result)
-    _state["result"] = result
+    start_port = ask_int("Starting UDP destination port", 33434, 1024, 64000)
+    try:
+        _keep(udp_trace(target_ip, iface, start_port, max_ttl, timeout, retries, rdns), target)
+    except OSError as e:
+        err(f"No trace: {e}")
 
 
 def module_iface_list():
@@ -1638,7 +1729,7 @@ def main_menu():
                   c(r.mode.value.upper(), C.YELLOW) +
                   c("  │  Hops : ", C.DIM) +
                   c(str(r.total_hops), C.GREEN) +
-                  c("  │  Success : ", C.DIM) +
+                  c("  │  Answers : ", C.DIM) +
                   c(f"{r.success_rate:.0f}%", sr_clr))
         else:
             print("  " + c("No trace session active", C.DIM))
@@ -1646,7 +1737,7 @@ def main_menu():
 
         items = [
             ("1", "Start Trace    ",
-             "TCP session-based — firewall/NAT bypass",    C.GREEN),
+             "TCP session-based — passes stateful firewalls",    C.GREEN),
             ("2", "Quick Trace    ",
              "ICMP fallback    — no session needed",        C.GREEN),
             ("3", "UDP Trace      ",
@@ -1661,6 +1752,8 @@ def main_menu():
              "ICMP reachability sweep of a CIDR range",     C.YELLOW),
             ("8", "AS Lookup      ",
              "Resolve ASN / Org for all hops",              C.MAGENTA),
+            ("9", "Compare Traces ",
+             "Where the path of two traces differs",        C.MAGENTA),
         ]
         for num, name, desc, clr in items:
             print("  " + c(f"[{num}]", clr) + "  " +
@@ -1675,7 +1768,7 @@ def main_menu():
 
         try:
             choice = input(c("\n  [»] Select option: ", C.YELLOW)).strip().upper()
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
             choice = "0"
 
         dispatch = {
@@ -1689,6 +1782,7 @@ def main_menu():
             "6": lambda: (module_export(),       pause()),
             "7": lambda: (module_ping_sweep(),   pause()),
             "8": lambda: (module_as_lookup(),    pause()),
+            "9": lambda: (module_compare(),      pause()),
         }
 
         if choice == "0":
@@ -1697,7 +1791,14 @@ def main_menu():
 
         action = dispatch.get(choice)
         if action:
-            action()
+            try:
+                action()
+            except KeyboardInterrupt:
+                print()
+                warn("Cancelled.")
+                pause()
+            except EOFError:
+                print()
         else:
             err("Invalid option — press H for help")
             time.sleep(1.2)
@@ -1743,7 +1844,10 @@ def run_self_test() -> int:
         check("trace JSON written under /tmp", out.is_file() and out.stat().st_size > 20)
         check("two hops in export", len(payload.get("hops", [])) == 2)
         check("TraceMode enum TCP", TraceMode.TCP.value == "tcp")
-        check("SCAPY optional flag is bool", isinstance(SCAPY_OK, bool))
+        check("same trace, same path", comparison_changes(payload, payload, compare_traces(payload, payload)) == [])
+        other = json.loads(json.dumps(payload)); other["hops"][0]["ip"] = "10.0.0.9"
+        check("other router found", comparison_changes(payload, other, compare_traces(payload, other))
+              == ["hop 1: 10.0.0.1 → 10.0.0.9"])
     except Exception as e:
         print(c(f"  [FAIL] crashed: {e}", C.RED))
         failed += 1
@@ -1757,24 +1861,151 @@ def run_self_test() -> int:
     return 1
 
 
-def _handle_exit(sig, frame):
-    print(c(f"\n\n  [✔] Interrupted — {WEBSITE} 🦉\n", C.YELLOW))
-    sys.exit(0)
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog=TOOL_NAME, description=f"{TOOL_NAME} {VERSION} — network path tracer (TCP session, ICMP, UDP)",
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog="""examples:
+  sudo OTraceX example.com -o monday.json
+  sudo OTraceX example.com --mode tcp --port 443 --asn
+  sudo OTraceX example.com --mode udp --max-hops 20 --probes 5
+  sudo OTraceX example.com --baseline monday.json -o changes.html
+  OTraceX --compare monday.json friday.json
+  sudo OTraceX --sweep 192.168.1.0/24
+
+Without arguments the menu opens; --manual shows its reference page.
+Exit status: 0 = target reached, 1 = error or not reached, 2 = wrong use,
+             3 = the path has changed (--baseline, --compare).""")
+    p.add_argument("target", nargs="?", help="host name or IPv4 address")
+    p.add_argument("--mode", choices=["icmp", "udp", "tcp"], default="icmp", help="kind of probes (icmp)")
+    p.add_argument("--port", type=int, help="TCP port (80) or first UDP port (33434)")
+    p.add_argument("--wait-session", action="store_true", help="with tcp: use a connection that you open yourself")
+    p.add_argument("--iface", help="network interface (default: the one of the route)")
+    p.add_argument("--max-hops", type=int, default=30, metavar="N", help="longest path to try (30)")
+    p.add_argument("--probes", type=int, default=3, metavar="N", help="probes per hop (3)")
+    p.add_argument("--timeout", type=float, default=2.0, metavar="SEC", help="wait for the answers of a hop (2)")
+    p.add_argument("--no-rdns", action="store_true", help="no host names")
+    p.add_argument("--asn", action="store_true", help="look up network and country of every hop")
+    p.add_argument("--baseline", metavar="OLD.json", help="trace, then compare with a saved trace")
+    p.add_argument("--compare", nargs=2, metavar=("OLD.json", "NEW.json"), help="compare two saved traces")
+    p.add_argument("--sweep", metavar="CIDR", help="ping every address of a range")
+    p.add_argument("--interfaces", action="store_true", help="list the network interfaces")
+    p.add_argument("-o", "--output", metavar="FILE", help="save as .json .csv .txt .html or .xml")
+    p.add_argument("--manual", action="store_true", help="show the reference page of the menu")
+    p.add_argument("--self-test", "-T", action="store_true", help="check the tool offline")
+    p.add_argument("--version", action="version", version=f"{TOOL_NAME} {VERSION}")
+    return p
+
+
+def run_cli(argv: List[str]) -> int:
+    parser = build_parser()
+    a = parser.parse_args(argv)
+    comparing = bool(a.compare or a.baseline)
+    kinds = (".json", ".csv", ".txt", ".html") + (() if comparing else (".xml",))
+    if a.output and Path(a.output).suffix.lower() not in kinds:
+        parser.error(f"--output needs a name ending in {' '.join(kinds)}")
+    if not (1 <= a.max_hops <= 64 and 1 <= a.probes <= 20 and 0.05 <= a.timeout <= 60):
+        parser.error("--max-hops 1-64, --probes 1-20, --timeout 0.05-60")
+    port = a.port if a.port is not None else {"tcp": 80, "udp": 33434}.get(a.mode, 0)
+    if a.port is not None and not 1 <= port <= (64000 if a.mode == "udp" else 65535):
+        parser.error("--port is out of range")
+    if a.self_test:
+        banner()
+        return run_self_test()
+    if a.manual:
+        show_help()
+        return 0
+    if a.interfaces:
+        module_iface_list()
+        return 0
+    try:
+        if a.compare:
+            return show_comparison(load_trace(a.compare[0]), load_trace(a.compare[1]), a.output or "")
+        if not a.target and not a.sweep:
+            parser.error("give a target, --sweep or --compare")
+        baseline = load_trace(a.baseline) if a.baseline else None
+        net = parse_range(a.sweep) if a.sweep else None
+        if a.iface and a.iface not in _list_interfaces():
+            raise ValueError(f"no such interface: {a.iface}")
+        if not _can_probe():
+            return 1
+        if net:
+            show_sweep(net, a.timeout, a.iface or "")
+            return 0
+        target_ip = _resolve(a.target)
+        if not target_ip:
+            raise ValueError(f"cannot resolve: {a.target}")
+        iface  = a.iface or route_iface(target_ip)
+        common = dict(max_ttl=a.max_hops, timeout=a.timeout, retries=a.probes - 1, rdns=not a.no_rdns)
+        if a.mode == "tcp":
+            if a.wait_session:
+                warn(f"Open a connection now:  nc {a.target} {port}   (waiting 60 s)")
+            result = tcp_trace(target_ip, port, iface, wait_for_user=60.0 if a.wait_session else 0, **common)
+        elif a.mode == "udp":
+            result = udp_trace(target_ip, iface, start_port=port, **common)
+        else:
+            result = icmp_trace(target_ip, iface, **common)
+        result.target = a.target
+        if a.asn:
+            add_networks(result)
+            display_hops(result)
+        display_summary(result)
+        if baseline:
+            return show_comparison(baseline, result.to_dict(), a.output or "")
+        if a.output:
+            export_result(result, a.output)
+            ok(f"Saved → {a.output}")
+        if result.notes == "interrupted":
+            return 130
+        return 0 if result.reached else 1
+    except (ValueError, OSError) as e:
+        err(str(e))
+        return 1
+
+
+def single_interrupt() -> None:
+    """Make one Ctrl+C count once.
+
+    A packaged program receives it twice, and the second one would break off
+    the clean-up that the first one started."""
+    armed = True
+
+    def rearm():
+        nonlocal armed
+        armed = True
+
+    def handler(signum, frame):
+        nonlocal armed
+        if not armed:           # the second one arrives while the first is raised
+            return
+        armed = False
+        _ctrl_c.set()
+        timer = threading.Timer(0.7, rearm)
+        timer.daemon = True
+        timer.start()
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, handler)
+    atexit.register(signal.signal, signal.SIGINT, signal.SIG_IGN)
+
+
+def main():
+    single_interrupt()
+    status = 0
+    try:
+        if len(sys.argv) > 1:
+            status = run_cli(sys.argv[1:])
+        else:
+            main_menu()
+    except KeyboardInterrupt:
+        print(c(f"\n\n  [✔] Interrupted — {WEBSITE} 🦉\n", C.YELLOW))
+        status = 130
+    except SystemExit as e:
+        status = e.code or 0
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # name lookups that are still on their way must not hold the program
+    os._exit(status)
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGINT,  _handle_exit)
-    signal.signal(signal.SIGTERM, _handle_exit)
-    try:
-        if len(sys.argv) > 1 and sys.argv[1] in ("--self-test", "-T"):
-            banner(); sys.exit(run_self_test())
-        if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
-            banner(); show_help(); sys.exit(0)
-        main_menu()
-    except KeyboardInterrupt:
-        _handle_exit(None, None)
-    except Exception as exc:
-        print(c(f"\n  [✘] Fatal error: {exc}", C.RED))
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
+    main()
